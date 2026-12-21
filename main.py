@@ -1,15 +1,24 @@
-"""Fastest maze shortest-path solver.
+"""Fastest maze shortest-path solver (optimized variant).
 
 Hybrid exact BFS, chosen per maze from cheap C-speed statistics:
-- shortcuts: adjacency, no walls, clear straight line, single row/column;
-- bitset BFS (one Python int, one bit per cell, level dilation in C) for
-  open / low-wall mazes whose Manhattan distance is modest, guarded by an
-  abort that falls back to cell BFS on winding corridors;
+- shortcuts: adjacency, clear straight line, single row/column, no walls;
+- budgeted bidirectional cell BFS before the bitset route, biased toward
+  expanding the E side (a trapped exit is the case bitset-from-S handles
+  worst): catches a trapped end / close S-E within a small claimed-cell
+  budget, else hands over to bitset (budget scales with maze size, so
+  overhead stays ~1-10% of the bitset run it protects);
+- bitset BFS (one Python int, one bit per cell, level dilation in C) when
+  a cost model says it beats cell BFS: per-level cost ~ cells, cell cost
+  ~ open cells, so bitset wins while Manhattan distance is below roughly
+  1550 * open-fraction (and walls are not dominant). Level cap is the
+  same cost model (~1700 * open-fraction levels): past that, cell BFS
+  would have been cheaper, so abort and switch. Corridor guard aborts
+  early when the frontier stays tiny on a large maze;
 - bidirectional cell BFS expanding the smaller frontier over a padded
   bytearray (newline sentinel + wall pad rows, visited marked in place),
   switching to plain unidirectional BFS when both frontiers stay tiny
-  (perfect / serpentine corridors, where one-way marking is cheaper).
-A short probe from E first catches a trapped exit before the bitset route.
+  (perfect / serpentine corridors), restarting on a fresh padded copy
+  (C memcpy) instead of tracking claimed cells.
 """
 import os
 
@@ -23,132 +32,12 @@ def _padded(chunk, stride):
     return bytearray(pad + body + pad)
 
 
-def _probe_ends(chunk, stride, s, e):
-    """Expand from each end for at most ~1024 claimed cells.
+def _cell(chunk, stride, s, e, budget=0):
+    """Bidirectional BFS (smaller frontier first) with corridor switch.
 
-    Returns the answer if an end's region is exhausted (-1) or E's
-    expansion reaches S, else None (neither end is trapped tiny).
+    budget > 0: return None once claimed cells exceed budget (caller
+    falls back to another engine). budget == 0: run to completion.
     """
-    g = _padded(chunk, stride)
-    gs = s + stride
-    ge = e + stride
-    g[gs] = 1
-    g[ge] = 2
-    frontier = [ge]
-    claimed = 1
-    level = 0
-    while frontier and claimed < 1024:
-        level += 1
-        nxt = []
-        app = nxt.append
-        for p in frontier:
-            n = p - 1
-            c = g[n]
-            if c == 46:
-                g[n] = 2
-                app(n)
-            elif c == 1:
-                return level
-            n = p + 1
-            c = g[n]
-            if c == 46:
-                g[n] = 2
-                app(n)
-            elif c == 1:
-                return level
-            n = p - stride
-            c = g[n]
-            if c == 46:
-                g[n] = 2
-                app(n)
-            elif c == 1:
-                return level
-            n = p + stride
-            c = g[n]
-            if c == 46:
-                g[n] = 2
-                app(n)
-            elif c == 1:
-                return level
-        frontier = nxt
-        claimed += len(frontier)
-    if not frontier:
-        return -1
-    frontier = [gs]
-    claimed = 1
-    while frontier and claimed < 1024:
-        nxt = []
-        app = nxt.append
-        for p in frontier:
-            n = p - 1
-            c = g[n]
-            if c == 46:
-                g[n] = 1
-                app(n)
-            elif c == 2:
-                return None
-            n = p + 1
-            c = g[n]
-            if c == 46:
-                g[n] = 1
-                app(n)
-            elif c == 2:
-                return None
-            n = p - stride
-            c = g[n]
-            if c == 46:
-                g[n] = 1
-                app(n)
-            elif c == 2:
-                return None
-            n = p + stride
-            c = g[n]
-            if c == 46:
-                g[n] = 1
-                app(n)
-            elif c == 2:
-                return None
-        frontier = nxt
-        claimed += len(frontier)
-    if not frontier:
-        return -1
-    return None
-
-
-def _bitset(chunk, stride, s, e, manh, cells):
-    """Level-by-level bitset BFS from S. None means abort to cell BFS."""
-    body = chunk if chunk.endswith(b'\n') else chunk + b'\n'
-    zeros = b'0' * stride
-    bits = zeros + body.translate(_TAB01) + zeros
-    total = len(bits)
-    open_mask = int(bits, 2)
-    start = 1 << (total - 1 - stride - s)
-    target = 1 << (total - 1 - stride - e)
-    unvisited = open_mask ^ start
-    frontier = start
-    dist = 0
-    level_cap = manh * 2 + 256
-    while frontier:
-        dist += 1
-        frontier = ((frontier << 1) | (frontier >> 1)
-                    | (frontier << stride) | (frontier >> stride)) & unvisited
-        if frontier & target:
-            return dist
-        if not frontier:
-            return -1
-        unvisited ^= frontier
-        if dist > level_cap:
-            return None
-        # Corridor guard, early only: a frontier still tiny after 64+ levels
-        # means a winding corridor where cell BFS is far cheaper. (Late in
-        # the search the frontier legitimately shrinks near the target.)
-        if cells > 20000 and dist in (64, 128, 192) and frontier.bit_count() < 16:
-            return None
-    return -1
-
-
-def _cell(chunk, stride, s, e):
-    """Bidirectional BFS (smaller frontier first) with corridor switch."""
     g = _padded(chunk, stride)
     gs = s + stride
     ge = e + stride
@@ -158,27 +47,21 @@ def _cell(chunk, stride, s, e):
     fb = [ge]
     da = 0
     db = 0
-    claimed_a = [gs]
-    claimed_b = [ge]
-    ca = 1
-    cb = 1
+    claimed = 2
     next_check = 512
     decided = False
     while fa and fb:
-        if len(fa) <= len(fb):
+        if len(fa) <= len(fb) and not (budget and len(fa) * 2 > len(fb)):
             da += 1
             tot = da + db
             nxt = []
             app = nxt.append
-            capp = claimed_a.append if not decided else None
             for p in fa:
                 n = p - 1
                 c = g[n]
                 if c == 46:
                     g[n] = 1
                     app(n)
-                    if capp:
-                        capp(n)
                 elif c == 2:
                     return tot
                 n = p + 1
@@ -186,8 +69,6 @@ def _cell(chunk, stride, s, e):
                 if c == 46:
                     g[n] = 1
                     app(n)
-                    if capp:
-                        capp(n)
                 elif c == 2:
                     return tot
                 n = p - stride
@@ -195,8 +76,6 @@ def _cell(chunk, stride, s, e):
                 if c == 46:
                     g[n] = 1
                     app(n)
-                    if capp:
-                        capp(n)
                 elif c == 2:
                     return tot
                 n = p + stride
@@ -204,26 +83,21 @@ def _cell(chunk, stride, s, e):
                 if c == 46:
                     g[n] = 1
                     app(n)
-                    if capp:
-                        capp(n)
                 elif c == 2:
                     return tot
             fa = nxt
-            ca += len(fa)
+            claimed += len(fa)
         else:
             db += 1
             tot = da + db
             nxt = []
             app = nxt.append
-            capp = claimed_b.append if not decided else None
             for p in fb:
                 n = p - 1
                 c = g[n]
                 if c == 46:
                     g[n] = 2
                     app(n)
-                    if capp:
-                        capp(n)
                 elif c == 1:
                     return tot
                 n = p + 1
@@ -231,8 +105,6 @@ def _cell(chunk, stride, s, e):
                 if c == 46:
                     g[n] = 2
                     app(n)
-                    if capp:
-                        capp(n)
                 elif c == 1:
                     return tot
                 n = p - stride
@@ -240,8 +112,6 @@ def _cell(chunk, stride, s, e):
                 if c == 46:
                     g[n] = 2
                     app(n)
-                    if capp:
-                        capp(n)
                 elif c == 1:
                     return tot
                 n = p + stride
@@ -249,22 +119,21 @@ def _cell(chunk, stride, s, e):
                 if c == 46:
                     g[n] = 2
                     app(n)
-                    if capp:
-                        capp(n)
                 elif c == 1:
                     return tot
             fb = nxt
-            cb += len(fb)
-        if fa and fb and not decided and ca + cb >= next_check:
+            claimed += len(fb)
+        if budget and claimed > budget:
+            return None
+        if fa and fb and not decided and claimed >= next_check:
             if len(fa) <= 24 and len(fb) <= 24 and (
-                    ca + cb >= 8192 or da + db >= 512
+                    claimed >= 8192 or da + db >= 512
                     or (len(fa) <= 8 and len(fb) <= 8 and da + db >= 256)):
-                # Both sides are corridor-like: restart one-way, whose
-                # in-place marking needs no meet check per neighbour.
-                for p in claimed_a:
-                    g[p] = 46
-                for p in claimed_b:
-                    g[p] = 46
+                if budget:
+                    return None
+                # Both sides are corridor-like: restart one-way on a fresh
+                # padded copy, whose in-place marking needs no meet check.
+                g = _padded(chunk, stride)
                 g[gs] = 35
                 g[ge] = 46
                 frontier = [gs]
@@ -300,12 +169,47 @@ def _cell(chunk, stride, s, e):
                             app(n)
                     frontier = nxt
                 return -1
-            if ca + cb >= 8192:
+            if claimed >= 8192:
                 decided = True
-                claimed_a = claimed_b = None
             else:
-                while next_check <= ca + cb:
+                while next_check <= claimed:
                     next_check *= 2
+    return -1
+
+
+def _bitset(chunk, stride, s, e, manh, cells, level_cap):
+    """Level-by-level bitset BFS from S. None means abort to cell BFS.
+
+    No pad rows needed: newline bits are 0 in the open mask, so horizontal
+    shifts wrap into a newline (blocked), and vertical shifts off the top
+    or bottom fall outside the mask.
+    """
+    body = chunk if chunk.endswith(b'\n') else chunk + b'\n'
+    bits = body.translate(_TAB01)
+    total = len(bits)
+    open_mask = int(bits, 2)
+    start = 1 << (total - 1 - s)
+    target = 1 << (total - 1 - e)
+    unvisited = open_mask ^ start
+    frontier = start
+    dist = 0
+    guard = cells > 20000
+    while frontier:
+        dist += 1
+        frontier = ((frontier << 1) | (frontier >> 1)
+                    | (frontier << stride) | (frontier >> stride)) & unvisited
+        if frontier & target:
+            return dist
+        if not frontier:
+            return -1
+        unvisited ^= frontier
+        if dist > level_cap:
+            return None
+        # Corridor guard, early only: a frontier still tiny after 64+ levels
+        # means a winding corridor where cell BFS is far cheaper. (Late in
+        # the search the frontier legitimately shrinks near the target.)
+        if guard and dist in (64, 128, 192) and frontier.bit_count() < 16:
+            return None
     return -1
 
 
@@ -335,32 +239,45 @@ def solve_maze(chunk):
         lo, hi = (s, e) if s < e else (e, s)
         if chunk[lo:hi:stride].find(35) < 0:
             return manh
-    if chunk.find(35) < 0:
-        return manh
     # Wall share from three sampled blocks (exact count is slow when walls
     # are many; a mis-estimate only picks the other exact engine).
+    # count() with start/end avoids copying the sample blocks.
     if cells <= 16384:
-        sample = chunk
+        walls = chunk.count(35)
+        denom = len(chunk)
     else:
         mid = len(chunk) // 2
-        sample = chunk[:4096] + chunk[mid - 2048:mid + 2048] + chunk[-4096:]
-    walls = sample.count(35)
-    denom = len(sample)
-    # Bitset route for open-ish mazes; cell route otherwise.
-    if cells >= 300 and walls * 10 <= denom * 3:
-        if walls * 100 <= denom * 3:
-            manh_cap = 1200
-        elif walls * 100 <= denom * 15:
-            manh_cap = 950
-        else:
-            manh_cap = 850
-        if manh <= manh_cap:
-            probed = _probe_ends(chunk, stride, s, e)
-            if probed is not None:
-                return probed
-            ans = _bitset(chunk, stride, s, e, manh, cells)
+        walls = (chunk.count(35, 0, 4096)
+                 + chunk.count(35, mid - 2048, mid + 2048)
+                 + chunk.count(35, len(chunk) - 4096, len(chunk)))
+        denom = 12288
+    if walls == 0 and chunk.find(35) < 0:
+        return manh
+    # Cost model: bitset ~ setup + dist * cells (C big-int ops);
+    # cell BFS ~ open cells (Python loop). Bitset wins while manh is
+    # below ~1550 * open-fraction, provided walls are not dominant
+    # (perfect-maze-like, where the path winds far beyond manh).
+    # walls/denom counts newlines in denom, so open-fraction is slightly
+    # overestimated; the constants absorb that.
+    if cells >= 200 and walls * 100 <= denom * 42 \
+            and manh * denom <= 1550 * (denom - walls):
+        # Budgeted bidirectional pre-check: catches trapped ends and
+        # close S/E that bitset would waste a full scan on. Budget
+        # scales with size so its worst-case waste stays small next
+        # to the bitset run (and tiny mazes skip it: bitset is cheap).
+        budget = cells // 24
+        if budget > 4096:
+            budget = 4096
+        if budget >= 64:
+            ans = _cell(chunk, stride, s, e, budget)
             if ans is not None:
                 return ans
+        level_cap = 1700 * (denom - walls) // denom
+        if level_cap < manh + 256:
+            level_cap = manh + 256
+        ans = _bitset(chunk, stride, s, e, manh, cells, level_cap)
+        if ans is not None:
+            return ans
     return _cell(chunk, stride, s, e)
 
 
